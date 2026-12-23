@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube AI 智慧雙語字幕 (斷句重組 / 獨立位置 / 單字偷看)
 // @namespace    https://github.com/local/yt-smart-subtitles
-// @version      1.2.0
+// @version      1.3.0
 // @description  解決 YouTube 字幕斷句破碎問題：先合併完整句子再 AI 翻譯；原文/譯文獨立拖曳定位；支援譯文預設模糊/隱藏、熱鍵偷看與單字即時語境查詢及生字匯出。支援 OpenAI / Groq / 本地 Ollama。
 // @author       Antigravity
 // @license      MIT
@@ -39,6 +39,7 @@
     hideNative: true,
     autoTriggerCC: true,
     provider: 'openai', // 'openai' | 'groq' | 'ollama' | 'google' | 'custom'
+    wordProvider: 'same', // 'same' | provider key (獨立設定單字翻譯引擎)
     providers: {
       openai: {
         label: 'OpenAI',
@@ -144,6 +145,9 @@
       }
       if (!merged.provider || !merged.providers?.[merged.provider]) {
         merged.provider = 'openai';
+      }
+      if (!merged.wordProvider || (merged.wordProvider !== 'same' && !merged.providers?.[merged.wordProvider])) {
+        merged.wordProvider = 'same';
       }
       return merged;
     } catch {
@@ -1590,6 +1594,19 @@
     return config.providers[key] || config.providers.openai;
   }
 
+  function getWordProviderKey() {
+    const wp = config.wordProvider;
+    if (!wp || wp === 'same' || !config.providers?.[wp]) {
+      return config.provider || 'openai';
+    }
+    return wp;
+  }
+
+  function getWordProviderConfig() {
+    const key = getWordProviderKey();
+    return config.providers[key] || config.providers.openai;
+  }
+
   function normalizeChatEndpoint(rawUrl) {
     const trimmed = String(rawUrl || '').trim();
     if (!trimmed) return '';
@@ -2576,18 +2593,20 @@
   }
 
   async function lookupWordInContext(word, sentenceSrc, sentenceDst) {
-    const providerKey = (config.provider || 'openai') === 'google' ? 'google' : 'ai';
-    const cacheKey = `${providerKey}::${config.targetLang || ''}::${word.toLowerCase()}::${sentenceSrc.slice(0, 80)}`;
+    const wordProvKey = getWordProviderKey();
+    const engineTag = wordProvKey === 'google' ? 'google' : `ai:${wordProvKey}`;
+    const cacheKey = `${engineTag}::${config.targetLang || ''}::${word.toLowerCase()}::${sentenceSrc.slice(0, 80)}`;
     if (state.lookupCache.has(cacheKey)) {
       return state.lookupCache.get(cacheKey);
     }
 
-    if (providerKey === 'google') {
+    if (wordProvKey === 'google') {
       const parsed = await lookupWordWithGoogle(word, sentenceSrc, sentenceDst);
       state.lookupCache.set(cacheKey, parsed);
       return parsed;
     }
 
+    const wordProvCfg = getWordProviderConfig();
     const sysPrompt =
       `你是一位精準的語言家教。使用者正在看影片學外語，點擊了句子中的某個生字。\n` +
       `請以「${config.targetLang}」簡潔回答該字在「當前句子語境」中的意思。\n` +
@@ -2595,10 +2614,16 @@
 
     const userMsg = `單字：${word}\n所在原句：${sentenceSrc}` + (sentenceDst ? `\n參考譯文：${sentenceDst}` : '');
     try {
-      const raw = await callChatCompletion([
-        { role: 'system', content: sysPrompt },
-        { role: 'user', content: userMsg },
-      ]);
+      const raw = await callChatCompletion(
+        [
+          { role: 'system', content: sysPrompt },
+          { role: 'user', content: userMsg },
+        ],
+        {
+          providerOverride: wordProvCfg,
+          providerNameOverride: wordProvKey,
+        }
+      );
       const parsed = extractJsonFromLlm(raw);
       state.lookupCache.set(cacheKey, parsed);
       return parsed;
@@ -5444,6 +5469,12 @@
     };
 
     const providerSelect = el('select', { className: 'yt-select', style: { flex: '1', minWidth: '0' }, ...noPwMgrAttrs });
+    const wordProviderSelect = el('select', {
+      className: 'yt-select',
+      style: { width: '100%' },
+      title: '可與句子使用不同引擎（各引擎的網址/金鑰/模型請從上方「句子引擎」切換編輯）',
+      ...noPwMgrAttrs,
+    });
 
     const formatProviderOptionLabel = (key, p) => {
       if (BUILTIN_PROVIDER_LABELS[key]) return BUILTIN_PROVIDER_LABELS[key];
@@ -5453,14 +5484,26 @@
 
     const rebuildProviderSelect = () => {
       clearNode(providerSelect);
+      clearNode(wordProviderSelect);
+      wordProviderSelect.appendChild(el('option', { value: 'same' }, '跟隨句子引擎'));
       for (const [key, p] of getProviderEntries(draft.providers)) {
-        providerSelect.appendChild(el('option', { value: key }, formatProviderOptionLabel(key, p)));
+        const optLabel = formatProviderOptionLabel(key, p);
+        providerSelect.appendChild(el('option', { value: key }, optLabel));
+        wordProviderSelect.appendChild(el('option', { value: key }, optLabel));
       }
       if (!draft.providers[draft.provider]) {
         draft.provider = 'openai';
       }
       providerSelect.value = draft.provider;
+      if (!draft.wordProvider || (draft.wordProvider !== 'same' && !draft.providers[draft.wordProvider])) {
+        draft.wordProvider = 'same';
+      }
+      wordProviderSelect.value = draft.wordProvider;
     };
+
+    wordProviderSelect.addEventListener('change', () => {
+      draft.wordProvider = wordProviderSelect.value || 'same';
+    });
 
     const profileNameInput = el('input', {
       className: 'yt-input',
@@ -5745,6 +5788,9 @@
         delete draft.providers[curKey];
         fetchedModelsByProvider.delete(curKey);
         draft.provider = 'custom';
+        if (draft.wordProvider === curKey) {
+          draft.wordProvider = 'same';
+        }
         rebuildProviderSelect();
         syncProviderFields();
       },
@@ -5797,8 +5843,11 @@
       const p = draft.providers[provKey];
       if (!p || !isCustomProviderKey(provKey)) return;
       p.label = profileNameInput.value.trim() || '自訂相容服務';
+      const optLabel = formatProviderOptionLabel(provKey, p);
       const opt = Array.from(providerSelect.options).find((o) => o.value === provKey);
-      if (opt) opt.textContent = formatProviderOptionLabel(provKey, p);
+      if (opt) opt.textContent = optLabel;
+      const wOpt = Array.from(wordProviderSelect.options).find((o) => o.value === provKey);
+      if (wOpt) wOpt.textContent = optLabel;
     });
 
     rebuildProviderSelect();
@@ -5814,7 +5863,7 @@
       el('div', { className: 'yt-set-section' }, [
         el('div', { className: 'yt-set-sec-title' }, '1. 翻譯引擎'),
         el('div', { className: 'yt-set-row' }, [
-          el('span', { className: 'yt-set-label' }, '引擎'),
+          el('span', { className: 'yt-set-label' }, '句子引擎'),
           el('div', { style: { display: 'flex', gap: '6px', width: '100%', alignItems: 'center' } }, [
             providerSelect,
             addCustomProfileBtn,
@@ -5827,6 +5876,10 @@
         modelRow,
         modelSelectRow,
         testApiRow,
+        el('div', { className: 'yt-set-row' }, [
+          el('span', { className: 'yt-set-label' }, '單字引擎'),
+          wordProviderSelect,
+        ]),
         el('div', { className: 'yt-set-row' }, [
           el('span', { className: 'yt-set-label' }, '翻譯成'),
           targetLangInput,
@@ -6099,6 +6152,7 @@
         const prevPrefLangs = (config.preferredSourceLangs || []).join(',');
         const prevEnglishOnly = config.englishOnly !== false;
 
+        draft.wordProvider = wordProviderSelect.value || 'same';
         draft.targetLang = targetLangInput.value.trim() || '繁體中文';
 
         draft.autoScaleFont = autoScaleFontChk.checked;
