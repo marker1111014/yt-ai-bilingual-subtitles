@@ -4,6 +4,7 @@
 // @version      1.1.0
 // @description  解決 YouTube 字幕斷句破碎問題：先合併完整句子再 AI 翻譯；原文/譯文獨立拖曳定位；支援譯文預設模糊/隱藏、熱鍵偷看與單字即時語境查詢及生字匯出。支援 OpenAI / Groq / 本地 Ollama。
 // @author       Antigravity
+// @license      MIT
 // @match        *://www.youtube.com/*
 // @match        *://www.youtube-nocookie.com/embed/*
 // @run-at       document-start
