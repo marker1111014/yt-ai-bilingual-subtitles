@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube AI 智慧雙語字幕 (斷句重組 / 獨立位置 / 單字偷看)
 // @namespace    https://github.com/local/yt-smart-subtitles
-// @version      1.1.0
+// @version      1.2.0
 // @description  解決 YouTube 字幕斷句破碎問題：先合併完整句子再 AI 翻譯；原文/譯文獨立拖曳定位；支援譯文預設模糊/隱藏、熱鍵偷看與單字即時語境查詢及生字匯出。支援 OpenAI / Groq / 本地 Ollama。
 // @author       Antigravity
 // @license      MIT
@@ -1590,6 +1590,61 @@
     return config.providers[key] || config.providers.openai;
   }
 
+  function normalizeChatEndpoint(rawUrl) {
+    const trimmed = String(rawUrl || '').trim();
+    if (!trimmed) return '';
+    try {
+      const hasScheme = /^https?:\/\//i.test(trimmed);
+      const u = new URL(hasScheme ? trimmed : `https://${trimmed}`);
+      let path = u.pathname.replace(/\/+$/, '');
+      if (/\/chat\/completions$/i.test(path)) {
+        // Already complete
+      } else if (/\/v\d+(?:beta\d*)?\/openai$/i.test(path)) {
+        path = `${path}/chat/completions`;
+      } else if (/\/v\d+(?:beta\d*)?$/i.test(path)) {
+        path = `${path}/chat/completions`;
+      } else if (/\/openai$/i.test(path)) {
+        path = `${path}/v1/chat/completions`;
+      } else if (/\/chat$/i.test(path)) {
+        path = `${path}/completions`;
+      } else {
+        path = `${path}/v1/chat/completions`;
+      }
+      u.pathname = path;
+      return u.toString();
+    } catch {
+      const clean = trimmed.replace(/\/+$/, '');
+      if (/\/chat\/completions$/i.test(clean)) return clean;
+      if (/\/v\d+(?:beta\d*)?\/openai$/i.test(clean)) return `${clean}/chat/completions`;
+      if (/\/v\d+(?:beta\d*)?$/i.test(clean)) return `${clean}/chat/completions`;
+      if (/\/openai$/i.test(clean)) return `${clean}/v1/chat/completions`;
+      if (/\/chat$/i.test(clean)) return `${clean}/completions`;
+      return `${clean}/v1/chat/completions`;
+    }
+  }
+
+  function deriveModelsEndpoint(rawUrl) {
+    const normalized = normalizeChatEndpoint(rawUrl);
+    if (!normalized) return '';
+    try {
+      const u = new URL(normalized);
+      let path = u.pathname.replace(/\/+$/, '');
+      if (/\/chat\/completions$/i.test(path)) {
+        path = path.replace(/\/chat\/completions$/i, '/models');
+      } else if (/\/models$/i.test(path)) {
+        // Already models endpoint
+      } else {
+        path = `${path}/models`;
+      }
+      u.pathname = path;
+      u.search = '';
+      u.hash = '';
+      return u.toString();
+    } catch {
+      return normalized.replace(/\/chat\/completions$/i, '/models');
+    }
+  }
+
   function extractJsonFromLlm(rawText) {
     if (!rawText) throw new Error('模型回傳空白內容');
     // 清除推理模型 (DeepSeek R1 / Qwen3) 的 <think> 標籤
@@ -1698,7 +1753,7 @@
     });
   }
 
-  function gmFetchGetJson(url, { trackAbort = false, timeoutMs = 15000 } = {}) {
+  function gmFetchGetJson(url, { trackAbort = false, timeoutMs = 15000, headers = null, serviceName = 'Google 翻譯' } = {}) {
     return new Promise((resolve, reject) => {
       let settled = false;
       let watchdog = null;
@@ -1717,7 +1772,7 @@
         fn(arg);
       };
 
-      req = GM_xmlhttpRequest({
+      const reqOpts = {
         method: 'GET',
         url,
         timeout: effectiveTimeout,
@@ -1726,19 +1781,23 @@
             try {
               finish(resolve, JSON.parse(res.responseText));
             } catch (e) {
-              finish(reject, new Error(`Google 翻譯回應無法解析：${e.message}`));
+              finish(reject, new Error(`${serviceName}回應無法解析：${e.message}`));
             }
           } else {
-            const err = new Error(`Google 翻譯請求失敗 (HTTP ${res.status})`);
+            const err = new Error(
+              serviceName === 'Google 翻譯'
+                ? `Google 翻譯請求失敗 (HTTP ${res.status})`
+                : formatFriendlyApiError(res.status, res.responseText)
+            );
             err.status = res.status;
             finish(reject, err);
           }
         },
         onerror: () => {
-          finish(reject, new Error('無法連線至 Google 翻譯服務'));
+          finish(reject, new Error(`無法連線至${serviceName}服務`));
         },
         ontimeout: () => {
-          const err = new Error(`Google 翻譯連線逾時 (${Math.round(effectiveTimeout / 1000)} 秒)`);
+          const err = new Error(`${serviceName}連線逾時 (${Math.round(effectiveTimeout / 1000)} 秒)`);
           err.isTimeout = true;
           finish(reject, err);
         },
@@ -1747,12 +1806,16 @@
           err.isAborted = true;
           finish(reject, err);
         },
-      });
+      };
+      if (headers && typeof headers === 'object' && Object.keys(headers).length > 0) {
+        reqOpts.headers = headers;
+      }
+      req = GM_xmlhttpRequest(reqOpts);
 
       if (!settled) {
         if (trackAbort && req) state.activeReqs.add(req);
         watchdog = setTimeout(() => {
-          const err = new Error('Google 翻譯連線無回應逾時');
+          const err = new Error(`${serviceName}連線無回應逾時`);
           err.isTimeout = true;
           finish(reject, err);
           try {
@@ -1761,6 +1824,45 @@
         }, effectiveTimeout + watchdogGrace);
       }
     });
+  }
+
+  async function fetchProviderModels(rawEndpoint, apiKey = '') {
+    const modelsUrl = deriveModelsEndpoint(rawEndpoint);
+    if (!modelsUrl) throw new Error('請先填寫 API 連線網址');
+
+    const headers = {};
+    const key = String(apiKey || '').trim();
+    if (key) {
+      headers.Authorization = `Bearer ${key}`;
+    }
+
+    const data = await gmFetchGetJson(modelsUrl, {
+      timeoutMs: 12000,
+      headers: Object.keys(headers).length ? headers : undefined,
+      serviceName: '模型清單',
+    });
+
+    const list = Array.isArray(data)
+      ? data
+      : Array.isArray(data?.data)
+        ? data.data
+        : Array.isArray(data?.models)
+          ? data.models
+          : [];
+
+    const ids = [];
+    const seen = new Set();
+    for (const item of list) {
+      const id = typeof item === 'string'
+        ? item.trim()
+        : String(item?.id || item?.name || '').trim();
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        ids.push(id);
+      }
+    }
+    ids.sort((a, b) => a.localeCompare(b));
+    return { modelsUrl, models: ids };
   }
 
   function mapTargetLangToGoogleCode(targetLang) {
@@ -1992,7 +2094,8 @@
   ) {
     const providerName = providerNameOverride || config.provider || 'openai';
     const p = providerOverride || getActiveProviderConfig();
-    if (!p.endpoint) throw new Error('請先填寫 AI 連線網址');
+    const endpoint = normalizeChatEndpoint(p.endpoint);
+    if (!endpoint) throw new Error('請先填寫 AI 連線網址');
     if (!p.model) throw new Error('請先填寫要使用的模型名稱');
     if (providerName !== 'ollama' && !p.apiKey) {
       throw new Error(`還沒設定 ${p.label || providerName} 金鑰（點此設定後就能開始翻譯）`);
@@ -2016,13 +2119,13 @@
 
     let data;
     try {
-      data = await gmFetchJson(p.endpoint, headers, payload, { trackAbort });
+      data = await gmFetchJson(endpoint, headers, payload, { trackAbort });
     } catch (err) {
       if (err.isAborted) throw err;
       // 部分本地 Ollama 模型不支援 response_format: json_object，自動降級重試
       if (preferJson && /400|response_format|unsupported/i.test(err.message)) {
         delete payload.response_format;
-        data = await gmFetchJson(p.endpoint, headers, payload, { trackAbort });
+        data = await gmFetchJson(endpoint, headers, payload, { trackAbort });
       } else {
         throw err;
       }
@@ -5368,7 +5471,7 @@
     const endpointInput = el('input', {
       className: 'yt-input',
       type: 'text',
-      placeholder: 'API 網址',
+      placeholder: 'API 網址（只填網域/路徑會自動補全）',
       ...noPwMgrAttrs,
     });
     // 不使用 type="password"，改以 CSS -webkit-text-security 遮蔽並加註 data-bwignore，防止 Bitwarden 誤判成 Google 登入密碼彈出更新提示
@@ -5377,7 +5480,7 @@
       className: 'yt-input yt-input-secret',
       type: 'text',
       name: 'yt-ai-sub-token-field',
-      placeholder: 'API Key',
+      placeholder: 'API Key（本地/免金鑰服務可留空）',
       ...noPwMgrAttrs,
     });
     const toggleKeyRevealBtn = el('button', {
@@ -5399,7 +5502,182 @@
       apiKeyInput.value = '';
     };
 
-    const modelInput = el('input', { className: 'yt-input', type: 'text', placeholder: '如：gpt-4o-mini', ...noPwMgrAttrs });
+    const fetchedModelsByProvider = new Map();
+    const apiStatusEl = el('div', {
+      style: {
+        fontSize: '12px',
+        color: '#a8d1ff',
+        lineHeight: '1.4',
+        wordBreak: 'break-word',
+        flex: '1',
+        minWidth: '0',
+      },
+    });
+    const setApiStatus = (msg, isError = false) => {
+      apiStatusEl.textContent = msg || '';
+      apiStatusEl.style.color = isError ? '#ff7875' : '#b7eb8f';
+    };
+
+    const modelInput = el('input', {
+      className: 'yt-input',
+      type: 'text',
+      placeholder: '如：gpt-4o-mini',
+      style: { flex: '1', minWidth: '0' },
+      ...noPwMgrAttrs,
+    });
+    const modelSelect = el('select', {
+      className: 'yt-select',
+      style: { width: '100%' },
+      ...noPwMgrAttrs,
+    });
+    const modelSelectRow = el('div', { className: 'yt-set-row yt-sub-hidden' }, [
+      el('span', { className: 'yt-set-label' }, '選擇模型'),
+      modelSelect,
+    ]);
+
+    const renderFetchedModelOptions = (provKey) => {
+      const models = fetchedModelsByProvider.get(provKey) || [];
+      clearNode(modelSelect);
+      if (!models.length) {
+        modelSelectRow.classList.add('yt-sub-hidden');
+        return;
+      }
+      modelSelect.appendChild(el('option', { value: '' }, `請選擇模型（共 ${models.length} 個）`));
+      for (const id of models) {
+        modelSelect.appendChild(el('option', { value: id }, id));
+      }
+      if (models.includes(modelInput.value.trim())) {
+        modelSelect.value = modelInput.value.trim();
+      }
+      modelSelectRow.classList.remove('yt-sub-hidden');
+    };
+
+    modelSelect.addEventListener('change', () => {
+      const picked = modelSelect.value;
+      if (!picked) return;
+      modelInput.value = picked;
+      const p = draft.providers[draft.provider];
+      if (p) p.model = picked;
+    });
+
+    const applyEndpointAutocomplete = () => {
+      if (draft.provider === 'google') return '';
+      const raw = endpointInput.value.trim();
+      if (!raw) return '';
+      const normalized = normalizeChatEndpoint(raw);
+      if (normalized && normalized !== endpointInput.value.trim()) {
+        endpointInput.value = normalized;
+      }
+      return normalized;
+    };
+
+    endpointInput.addEventListener('blur', () => {
+      const before = endpointInput.value.trim();
+      const after = applyEndpointAutocomplete();
+      if (after && after !== before) {
+        setApiStatus(`已自動補全網址：${after}`, false);
+      }
+    });
+
+    const fetchModelsBtn = el('button', {
+      type: 'button',
+      className: 'yt-btn yt-btn-sec',
+      style: { flexShrink: '0', padding: '6px 10px' },
+      onclick: async () => {
+        const provKey = draft.provider;
+        if (provKey === 'google') return;
+        const normalized = applyEndpointAutocomplete();
+        if (!normalized) {
+          setApiStatus('請先填寫 API 連線網址', true);
+          endpointInput.focus();
+          return;
+        }
+        saveCurrentProviderFields();
+        const apiKey = apiKeyInput.value.trim();
+        fetchModelsBtn.disabled = true;
+        fetchModelsBtn.textContent = '拉取中...';
+        setApiStatus('正在拉取模型清單...', false);
+        apiStatusEl.style.color = '#a8d1ff';
+        try {
+          const { models } = await fetchProviderModels(normalized, apiKey);
+          if (!models.length) {
+            fetchedModelsByProvider.delete(provKey);
+            renderFetchedModelOptions(provKey);
+            setApiStatus('已連線，但回傳的模型清單是空的', true);
+          } else {
+            fetchedModelsByProvider.set(provKey, models);
+            renderFetchedModelOptions(provKey);
+            if (!modelInput.value.trim()) {
+              modelInput.value = models[0];
+              modelSelect.value = models[0];
+              if (draft.providers[provKey]) draft.providers[provKey].model = models[0];
+            }
+            setApiStatus(`已載入 ${models.length} 個模型`, false);
+          }
+        } catch (err) {
+          setApiStatus(err?.message || '拉取模型清單失敗', true);
+        } finally {
+          fetchModelsBtn.disabled = false;
+          fetchModelsBtn.textContent = '拉取模型';
+        }
+      },
+    }, '拉取模型');
+
+    const testApiBtn = el('button', {
+      type: 'button',
+      className: 'yt-btn yt-btn-sec',
+      style: { flexShrink: '0', padding: '6px 12px' },
+      onclick: async () => {
+        if (draft.provider === 'google') return;
+        const normalized = applyEndpointAutocomplete();
+        saveCurrentProviderFields();
+        if (!normalized) {
+          setApiStatus('請先填寫 API 連線網址', true);
+          endpointInput.focus();
+          return;
+        }
+        const model = modelInput.value.trim();
+        if (!model) {
+          setApiStatus('請先填寫或拉取選擇模型', true);
+          modelInput.focus();
+          return;
+        }
+        const apiKey = apiKeyInput.value.trim();
+        const headers = { 'Content-Type': 'application/json' };
+        if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+
+        testApiBtn.disabled = true;
+        testApiBtn.textContent = '測試中...';
+        setApiStatus('正在測試 API 連線...', false);
+        apiStatusEl.style.color = '#a8d1ff';
+        const t0 = Date.now();
+        try {
+          const data = await gmFetchJson(
+            normalized,
+            headers,
+            {
+              model,
+              messages: [{ role: 'user', content: 'Reply OK' }],
+              temperature: 0,
+              max_tokens: 8,
+            },
+            { timeoutMs: 15000 }
+          );
+          const reply = String(data?.choices?.[0]?.message?.content ?? data?.message?.content ?? '')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 40);
+          const ms = Date.now() - t0;
+          setApiStatus(`連線成功（${ms} ms）${reply ? `：${reply}` : ''}`, false);
+        } catch (err) {
+          setApiStatus(err?.message || 'API 測試失敗', true);
+        } finally {
+          testApiBtn.disabled = false;
+          testApiBtn.textContent = '測試 API';
+        }
+      },
+    }, '測試 API');
+
     const targetLangInput = el('input', {
       className: 'yt-input',
       type: 'text',
@@ -5422,7 +5700,17 @@
     ]);
     const modelRow = el('div', { className: 'yt-set-row' }, [
       el('span', { className: 'yt-set-label' }, '模型'),
-      modelInput,
+      el('div', { style: { display: 'flex', gap: '6px', width: '100%' } }, [
+        modelInput,
+        fetchModelsBtn,
+      ]),
+    ]);
+    const testApiRow = el('div', { className: 'yt-set-row' }, [
+      el('span', { className: 'yt-set-label' }, '連線測試'),
+      el('div', { style: { display: 'flex', gap: '8px', width: '100%', alignItems: 'center' } }, [
+        testApiBtn,
+        apiStatusEl,
+      ]),
     ]);
 
     const addCustomProfileBtn = el('button', {
@@ -5455,6 +5743,7 @@
         const curKey = draft.provider;
         if (!/^custom_/.test(String(curKey || ''))) return;
         delete draft.providers[curKey];
+        fetchedModelsByProvider.delete(curKey);
         draft.provider = 'custom';
         rebuildProviderSelect();
         syncProviderFields();
@@ -5470,15 +5759,22 @@
 
       profileNameInput.value = p.label || '自訂相容服務';
       endpointInput.value = p.endpoint || '';
-      endpointInput.placeholder = isCustom ? 'https://.../v1/chat/completions' : 'API 網址';
+      endpointInput.placeholder = isCustom ? 'https://.../v1/chat/completions（可只填前綴）' : 'API 網址';
       apiKeyInput.value = p.apiKey || '';
       modelInput.value = p.model || '';
+      setApiStatus('', false);
 
       profileNameRow.classList.toggle('yt-sub-hidden', !isCustom);
       deleteCustomProfileBtn.classList.toggle('yt-sub-hidden', !isDeletableCustom);
       endpointRow.classList.toggle('yt-sub-hidden', isGoogle);
       apiKeyRow.classList.toggle('yt-sub-hidden', isGoogle);
       modelRow.classList.toggle('yt-sub-hidden', isGoogle);
+      testApiRow.classList.toggle('yt-sub-hidden', isGoogle);
+      if (isGoogle) {
+        modelSelectRow.classList.add('yt-sub-hidden');
+      } else {
+        renderFetchedModelOptions(provKey);
+      }
     };
     const saveCurrentProviderFields = () => {
       const provKey = draft.provider;
@@ -5487,7 +5783,11 @@
       if (isCustomProviderKey(provKey)) {
         p.label = profileNameInput.value.trim() || '自訂相容服務';
       }
-      p.endpoint = endpointInput.value.trim();
+      const rawEndpoint = endpointInput.value.trim();
+      p.endpoint = provKey === 'google' ? rawEndpoint : (rawEndpoint ? normalizeChatEndpoint(rawEndpoint) : '');
+      if (provKey !== 'google' && p.endpoint && p.endpoint !== rawEndpoint) {
+        endpointInput.value = p.endpoint;
+      }
       p.apiKey = apiKeyInput.value.trim();
       p.model = modelInput.value.trim();
     };
@@ -5525,6 +5825,8 @@
         endpointRow,
         apiKeyRow,
         modelRow,
+        modelSelectRow,
+        testApiRow,
         el('div', { className: 'yt-set-row' }, [
           el('span', { className: 'yt-set-label' }, '翻譯成'),
           targetLangInput,
